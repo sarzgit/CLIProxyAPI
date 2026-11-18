@@ -6,6 +6,7 @@ package logging
 import (
 	"fmt"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
@@ -146,6 +147,9 @@ type FileRequestLogger struct {
 	// errorLogsMaxFiles limits the number of error log files retained.
 	errorLogsMaxFiles int
 
+	// errorLogsOmitPayloads drops request payloads from error-only logs.
+	errorLogsOmitPayloads atomic.Bool
+
 	homeEnabled bool
 }
 
@@ -191,6 +195,11 @@ func (l *FileRequestLogger) IsEnabled() bool {
 //   - enabled: Whether request logging should be enabled
 func (l *FileRequestLogger) SetEnabled(enabled bool) {
 	l.enabled = enabled
+}
+
+// SetErrorLogsOmitPayloads controls whether error-only logs drop request payloads.
+func (l *FileRequestLogger) SetErrorLogsOmitPayloads(omit bool) {
+	l.errorLogsOmitPayloads.Store(omit)
 }
 
 // SetErrorLogsMaxFiles updates the maximum number of error log files to retain.

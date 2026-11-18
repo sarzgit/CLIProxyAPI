@@ -68,6 +68,20 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 		return nil
 	}
 
+	if force && !l.enabled && l.errorLogsOmitPayloads.Load() {
+		// With error-logs-omit-payloads on, error-only logs keep diagnostics but not
+		// conversation content: request payloads and websocket transcripts are
+		// replaced by a size note. The deferred cleanup above still
+		// removes the original temp-file sources.
+		body = omittedPayloadNotice(len(body))
+		if len(apiRequest) > 0 || hasFileBodySourcePayload(apiRequestSource) {
+			apiRequest = omittedPayloadNotice(len(apiRequest))
+		}
+		apiRequestSource = nil
+		websocketTimeline, websocketTimelineSource = nil, nil
+		apiWebsocketTimeline, apiWebsocketTimelineSource = nil, nil
+	}
+
 	if l.homeEnabled && l.enabled {
 		responseToWrite, decompressErr := l.decompressResponse(responseHeaders, response)
 		if decompressErr != nil {
@@ -459,4 +473,13 @@ func (l *FileRequestLogger) writeRequestBodyTempFile(body []byte) (string, error
 		return "", errClose
 	}
 	return tmpPath, nil
+}
+
+// omittedPayloadNotice stands in for a request payload that error-only logging
+// does not keep. File-backed payloads report their in-memory size only.
+func omittedPayloadNotice(size int) []byte {
+	if size == 0 {
+		return []byte("[omitted: request payloads are not kept in error-only logs; enable request-log to capture them]\n")
+	}
+	return []byte(fmt.Sprintf("[omitted %d bytes: request payloads are not kept in error-only logs; enable request-log to capture them]\n", size))
 }
