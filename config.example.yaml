@@ -1265,6 +1265,11 @@ observability:
     # When exceeded, the oldest error log files are deleted. Default is 10. Set to 0 to disable cleanup.
     error-logs-max-files: 10
 
+    # With request-log off, omit request bodies, upstream requests and WebSocket transcripts
+    # from error logs. Responses, errors and metadata can still contain sensitive data.
+    # Temporary buffering may use disk. Full request logging is unaffected.
+    error-logs-omit-payloads: false
+
     # Record proxy request/response logs. Management requests are excluded.
     request-log: false
 

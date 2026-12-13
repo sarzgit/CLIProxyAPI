@@ -65,19 +65,6 @@ func (s *Server) UpdateClientsContext(ctx context.Context, cfg *config.Config) b
 		_ = yaml.Unmarshal(oldConfigYaml, &oldCfg)
 	}
 
-	// Update request logger enabled state if it has changed
-	previousRequestLog := false
-	if oldCfg != nil {
-		previousRequestLog = oldCfg.RequestLog
-	}
-	if s.requestLogger != nil && (oldCfg == nil || previousRequestLog != cfg.RequestLog) {
-		if s.loggerToggle != nil {
-			s.loggerToggle(cfg.RequestLog)
-		} else if toggler, ok := s.requestLogger.(interface{ SetEnabled(bool) }); ok {
-			toggler.SetEnabled(cfg.RequestLog)
-		}
-	}
-
 	if oldCfg == nil || oldCfg.Home.Enabled != cfg.Home.Enabled {
 		if setter, ok := s.requestLogger.(interface{ SetHomeEnabled(bool) }); ok {
 			setter.SetHomeEnabled(cfg.Home.Enabled)
@@ -99,12 +86,6 @@ func (s *Server) UpdateClientsContext(ctx context.Context, cfg *config.Config) b
 
 	if oldCfg == nil || oldCfg.RedisUsageQueueRetentionSeconds != cfg.RedisUsageQueueRetentionSeconds {
 		redisqueue.SetRetentionSeconds(cfg.RedisUsageQueueRetentionSeconds)
-	}
-
-	if s.requestLogger != nil && (oldCfg == nil || oldCfg.ErrorLogsMaxFiles != cfg.ErrorLogsMaxFiles) {
-		if setter, ok := s.requestLogger.(interface{ SetErrorLogsMaxFiles(int) }); ok {
-			setter.SetErrorLogsMaxFiles(cfg.ErrorLogsMaxFiles)
-		}
 	}
 
 	if oldCfg == nil || oldCfg.DisableCooling != cfg.DisableCooling {
@@ -254,7 +235,38 @@ func (s *Server) UpdateClientsContext(ctx context.Context, cfg *config.Config) b
 		vertexAICompatCount,
 		openAICompatCount,
 	)
-	return ctx.Err() == nil
+	return s.applyRequestLogPolicy(ctx, requestLogPolicy(cfg))
+}
+
+func requestLogPolicy(cfg *config.Config) logging.RequestLogPolicy {
+	return logging.RequestLogPolicy{Enabled: cfg.RequestLog, OmitPayloads: cfg.ErrorLogsOmitPayloads, MaxFiles: cfg.ErrorLogsMaxFiles}
+}
+
+func (s *Server) applyRequestLogPolicy(ctx context.Context, next logging.RequestLogPolicy) bool {
+	s.logPolicyMu.Lock()
+	defer s.logPolicyMu.Unlock()
+	if ctx.Err() != nil {
+		return false
+	}
+	previous := s.lastLogPolicy
+	if previous == next || s.requestLogger == nil {
+		return true
+	}
+	if logger, ok := s.requestLogger.(*logging.FileRequestLogger); ok {
+		logger.ApplyRequestLogPolicy(previous, next)
+	} else {
+		if setter, ok := s.requestLogger.(interface{ SetErrorLogsOmitPayloads(bool) }); ok && previous.OmitPayloads != next.OmitPayloads {
+			setter.SetErrorLogsOmitPayloads(next.OmitPayloads)
+		}
+		if setter, ok := s.requestLogger.(interface{ SetErrorLogsMaxFiles(int) }); ok && previous.MaxFiles != next.MaxFiles {
+			setter.SetErrorLogsMaxFiles(next.MaxFiles)
+		}
+		if s.loggerToggle != nil && previous.Enabled != next.Enabled {
+			s.loggerToggle(next.Enabled)
+		}
+	}
+	s.lastLogPolicy = next
+	return true
 }
 
 func (s *Server) SetWebsocketAuthChangeHandler(fn func(bool, bool)) {

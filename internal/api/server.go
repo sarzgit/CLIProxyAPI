@@ -71,6 +71,11 @@ type Server struct {
 	requestLogger logging.RequestLogger
 	loggerToggle  func(bool)
 
+	// The YAML snapshot may advance before a reload is cancelled. Only advance
+	// this baseline when the corresponding logger changes are committed.
+	logPolicyMu   sync.Mutex
+	lastLogPolicy logging.RequestLogPolicy
+
 	// configFilePath is the absolute path to the YAML config file for persistence.
 	configFilePath string
 
@@ -192,6 +197,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	}
 	s.requestLogger = requestLogger
 	s.loggerToggle = toggle
+	s.lastLogPolicy = requestLogPolicy(cfg)
 
 	engine.Use(logging.GinLogrusRecovery())
 	for _, mw := range optionState.extraMiddleware {

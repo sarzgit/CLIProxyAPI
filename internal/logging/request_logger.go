@@ -6,6 +6,7 @@ package logging
 import (
 	"fmt"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
@@ -137,8 +138,10 @@ type StreamingLogWriter interface {
 // FileRequestLogger implements RequestLogger using file-based storage.
 // It provides file-based logging functionality for HTTP requests and responses.
 type FileRequestLogger struct {
-	// enabled indicates whether request logging is currently enabled.
-	enabled bool
+	// Publish the switches and retention limit together. Cleanup uses the current limit.
+	policyMu              sync.RWMutex
+	enabled               bool
+	errorLogsOmitPayloads bool
 
 	// logsDir is the directory where log files are stored.
 	logsDir string
@@ -181,7 +184,36 @@ func NewFileRequestLogger(enabled bool, logsDir string, configDir string, errorL
 // Returns:
 //   - bool: True if logging is enabled, false otherwise
 func (l *FileRequestLogger) IsEnabled() bool {
-	return l.enabled
+	enabled, _ := l.requestLogPolicy()
+	return enabled
+}
+
+func (l *FileRequestLogger) requestLogPolicy() (bool, bool) {
+	l.policyMu.RLock()
+	defer l.policyMu.RUnlock()
+	return l.enabled, l.errorLogsOmitPayloads
+}
+
+// RequestLogPolicy contains the three settings published together on reload.
+type RequestLogPolicy struct {
+	Enabled      bool
+	OmitPayloads bool
+	MaxFiles     int
+}
+
+// ApplyRequestLogPolicy preserves any SDK overrides on unchanged settings.
+func (l *FileRequestLogger) ApplyRequestLogPolicy(previous, next RequestLogPolicy) {
+	l.policyMu.Lock()
+	defer l.policyMu.Unlock()
+	if next.Enabled != previous.Enabled {
+		l.enabled = next.Enabled
+	}
+	if next.OmitPayloads != previous.OmitPayloads {
+		l.errorLogsOmitPayloads = next.OmitPayloads
+	}
+	if next.MaxFiles != previous.MaxFiles {
+		l.errorLogsMaxFiles = next.MaxFiles
+	}
 }
 
 // SetEnabled updates the request logging enabled state.
@@ -190,11 +222,22 @@ func (l *FileRequestLogger) IsEnabled() bool {
 // Parameters:
 //   - enabled: Whether request logging should be enabled
 func (l *FileRequestLogger) SetEnabled(enabled bool) {
+	l.policyMu.Lock()
+	defer l.policyMu.Unlock()
 	l.enabled = enabled
+}
+
+// SetErrorLogsOmitPayloads controls whether error-only logs drop request payloads.
+func (l *FileRequestLogger) SetErrorLogsOmitPayloads(omit bool) {
+	l.policyMu.Lock()
+	defer l.policyMu.Unlock()
+	l.errorLogsOmitPayloads = omit
 }
 
 // SetErrorLogsMaxFiles updates the maximum number of error log files to retain.
 func (l *FileRequestLogger) SetErrorLogsMaxFiles(maxFiles int) {
+	l.policyMu.Lock()
+	defer l.policyMu.Unlock()
 	l.errorLogsMaxFiles = maxFiles
 }
 
