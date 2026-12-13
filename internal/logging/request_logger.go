@@ -194,11 +194,26 @@ func (l *FileRequestLogger) requestLogPolicy() (bool, bool) {
 	return l.enabled, l.errorLogsOmitPayloads
 }
 
-// SetRequestLogPolicy publishes the logging switches and retention limit together.
-func (l *FileRequestLogger) SetRequestLogPolicy(enabled, omitPayloads bool, maxFiles int) {
+// RequestLogPolicy contains the three settings published together on reload.
+type RequestLogPolicy struct {
+	Enabled      bool
+	OmitPayloads bool
+	MaxFiles     int
+}
+
+// ApplyRequestLogPolicy preserves any SDK overrides on unchanged settings.
+func (l *FileRequestLogger) ApplyRequestLogPolicy(previous, next RequestLogPolicy) {
 	l.policyMu.Lock()
 	defer l.policyMu.Unlock()
-	l.enabled, l.errorLogsOmitPayloads, l.errorLogsMaxFiles = enabled, omitPayloads, maxFiles
+	if next.Enabled != previous.Enabled {
+		l.enabled = next.Enabled
+	}
+	if next.OmitPayloads != previous.OmitPayloads {
+		l.errorLogsOmitPayloads = next.OmitPayloads
+	}
+	if next.MaxFiles != previous.MaxFiles {
+		l.errorLogsMaxFiles = next.MaxFiles
+	}
 }
 
 // SetEnabled updates the request logging enabled state.

@@ -235,28 +235,37 @@ func (s *Server) UpdateClientsContext(ctx context.Context, cfg *config.Config) b
 		vertexAICompatCount,
 		openAICompatCount,
 	)
-	// The comparison snapshot also covers settings applied earlier. Publish the
-	// file logging policy separately, only after the last cancellable step.
+	return s.applyRequestLogPolicy(ctx, requestLogPolicy(cfg))
+}
+
+func requestLogPolicy(cfg *config.Config) logging.RequestLogPolicy {
+	return logging.RequestLogPolicy{Enabled: cfg.RequestLog, OmitPayloads: cfg.ErrorLogsOmitPayloads, MaxFiles: cfg.ErrorLogsMaxFiles}
+}
+
+func (s *Server) applyRequestLogPolicy(ctx context.Context, next logging.RequestLogPolicy) bool {
+	s.logPolicyMu.Lock()
+	defer s.logPolicyMu.Unlock()
 	if ctx.Err() != nil {
 		return false
 	}
-	if fileLogger, ok := s.requestLogger.(*logging.FileRequestLogger); ok {
-		fileLogger.SetRequestLogPolicy(cfg.RequestLog, cfg.ErrorLogsOmitPayloads, cfg.ErrorLogsMaxFiles)
-	} else if s.requestLogger != nil {
-		// Custom loggers may implement only individual switches. Reapply them
-		// even when an interrupted reload already saved the same snapshot.
-		if setter, ok := s.requestLogger.(interface{ SetErrorLogsOmitPayloads(bool) }); ok {
-			setter.SetErrorLogsOmitPayloads(cfg.ErrorLogsOmitPayloads)
+	previous := s.lastLogPolicy
+	if previous == next || s.requestLogger == nil {
+		return true
+	}
+	if logger, ok := s.requestLogger.(*logging.FileRequestLogger); ok {
+		logger.ApplyRequestLogPolicy(previous, next)
+	} else {
+		if setter, ok := s.requestLogger.(interface{ SetErrorLogsOmitPayloads(bool) }); ok && previous.OmitPayloads != next.OmitPayloads {
+			setter.SetErrorLogsOmitPayloads(next.OmitPayloads)
 		}
-		if setter, ok := s.requestLogger.(interface{ SetErrorLogsMaxFiles(int) }); ok {
-			setter.SetErrorLogsMaxFiles(cfg.ErrorLogsMaxFiles)
+		if setter, ok := s.requestLogger.(interface{ SetErrorLogsMaxFiles(int) }); ok && previous.MaxFiles != next.MaxFiles {
+			setter.SetErrorLogsMaxFiles(next.MaxFiles)
 		}
-		if s.loggerToggle != nil {
-			s.loggerToggle(cfg.RequestLog)
-		} else if toggler, ok := s.requestLogger.(interface{ SetEnabled(bool) }); ok {
-			toggler.SetEnabled(cfg.RequestLog)
+		if s.loggerToggle != nil && previous.Enabled != next.Enabled {
+			s.loggerToggle(next.Enabled)
 		}
 	}
+	s.lastLogPolicy = next
 	return true
 }
 

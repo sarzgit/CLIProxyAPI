@@ -15,6 +15,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	sdklogging "github.com/router-for-me/CLIProxyAPI/v8/sdk/logging"
 )
 
 func TestErrorLogPayloadsStartupAndReload(t *testing.T) {
@@ -165,4 +166,88 @@ func TestLateCancelledReloadKeepsErrorLogLimit(t *testing.T) {
 		t.Fatal("could not lower retention limit")
 	}
 	check(1)
+}
+
+// Factory defaults differ deliberately from the file. A reload may update
+// only fields that changed since the last completed logging configuration.
+func TestErrorLogReloadPreservesSDKOverrides(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		t.Run(map[bool]string{false: "error-only", true: "full"}[full], func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("WRITABLE_PATH", root)
+			cfg := &config.Config{ErrorLogsMaxFiles: 10}
+			cfg.RequestLog = full
+			logger := sdklogging.NewFileRequestLoggerWithOptions(false, root, root, 0)
+			logger.SetErrorLogsOmitPayloads(true)
+			server := newTestServerWithConfig(t, cfg, WithRequestLoggerFactory(func(*config.Config, string) sdklogging.RequestLogger { return logger }))
+			server.engine.POST("/v1/test-override", func(c *gin.Context) {
+				middleware.CaptureAuthenticatedRequestBody(c)
+				if _, err := io.ReadAll(c.Request.Body); err != nil {
+					t.Error(err)
+				}
+				c.String(http.StatusBadGateway, "synthetic diagnostic")
+			})
+			next := *cfg
+			next.RequestRetry++
+			if !server.UpdateClientsContext(t.Context(), &next) {
+				t.Fatal("unrelated reload failed")
+			}
+			if logger.IsEnabled() {
+				t.Error("reload enabled full logging against factory choice")
+			}
+			check := func(requests, want int) {
+				t.Helper()
+				for range requests {
+					req := httptest.NewRequest(http.MethodPost, "/v1/test-override", strings.NewReader("synthetic-private-input"))
+					rec := httptest.NewRecorder()
+					server.engine.ServeHTTP(rec, req)
+					if rec.Code != http.StatusBadGateway {
+						t.Fatalf("unexpected status %d", rec.Code)
+					}
+				}
+				paths, err := filepath.Glob(filepath.Join(root, "error-*.log"))
+				if err != nil || len(paths) != want {
+					t.Fatalf("expected %d logs, got %d (%v)", want, len(paths), err)
+				}
+				for _, p := range paths {
+					data, err := os.ReadFile(p)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if strings.Contains(string(data), "synthetic-private-input") || !strings.Contains(string(data), "[omitted") {
+						t.Error("reload lost factory omission setting")
+						return
+					}
+				}
+			}
+			check(11, 11)
+			next.ErrorLogsMaxFiles = 2
+			if !server.UpdateClientsContext(t.Context(), &next) {
+				t.Fatal("retention change failed")
+			}
+			check(1, 2)
+		})
+	}
+}
+
+func TestErrorLogRetryAfterCancelledReload(t *testing.T) {
+	cfg := &config.Config{}
+	server, check := newErrorLogTestServer(t, cfg)
+	check(false)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	original := sdkAuth.GetTokenStore()
+	t.Cleanup(func() { sdkAuth.RegisterTokenStore(original) })
+	sdkAuth.RegisterTokenStore(cancelOnListStore{Store: original, cancel: cancel})
+	next := *cfg
+	next.ErrorLogsOmitPayloads = true
+	if server.UpdateClientsContext(ctx, &next) || ctx.Err() == nil {
+		t.Fatal("expected late cancellation")
+	}
+	sdkAuth.RegisterTokenStore(original)
+	check(false)
+	if !server.UpdateClientsContext(t.Context(), &next) {
+		t.Fatal("retry failed")
+	}
+	check(true)
 }

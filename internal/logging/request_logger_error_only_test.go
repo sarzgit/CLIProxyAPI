@@ -154,7 +154,10 @@ func TestOverlappingErrorLogUsesCurrentRetention(t *testing.T) {
 				t.Fatalf("first write returned before formatting: %v", err)
 			case <-pause.started:
 			}
-			logger.SetRequestLogPolicy(tc.full, true, tc.limit)
+			logger.ApplyRequestLogPolicy(
+				RequestLogPolicy{OmitPayloads: true, MaxFiles: 1},
+				RequestLogPolicy{Enabled: tc.full, OmitPayloads: true, MaxFiles: tc.limit},
+			)
 			for _, id := range []string{"newer1", "newer2"} {
 				if err := write(id, nil); err != nil {
 					t.Errorf("write %s: %v", id, err)
