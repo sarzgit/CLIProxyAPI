@@ -12,6 +12,23 @@ Send `Authorization: Bearer <management-key>` or `X-Management-Key: <management-
 OAuth callbacks validate a pending login state and do not require a management-key
 header. Home mode disables local management endpoints for both versions.
 
+## Quota history
+
+`GET /v8/management/quota/history` returns recorded Claude and Codex balances.
+Use `since` in Unix seconds to override the 14-day view. The response includes
+the last earlier sample when available. History keeps up to 30 days and 20,000
+readings per credential. Removed accounts appear as disabled during retention.
+A different account using the same credential ID starts a new series. If the
+provider supplies no independent account identity, a change of token grant can
+also start a new series. A Claude account UUID alone can come from the filename,
+so it cannot identify the owner by itself. Unidentifiable observations are skipped.
+
+Keep the private `quota-history-<hash>.json` file beside its configuration.
+The hash comes from the configuration filename. Renaming a configuration starts
+a separate history. Earlier builds used a shared `quota-history.json` file.
+It remains untouched and is not automatically imported because its owner is
+ambiguous. Do not include histories or backups in source control or images.
+
 ## Configuration endpoints
 
 All paths below are relative to `/v8/management`.
