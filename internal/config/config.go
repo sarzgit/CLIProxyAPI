@@ -84,7 +84,7 @@ type Config struct {
 	ErrorLogsMaxFiles int `yaml:"error-logs-max-files" json:"error-logs-max-files"`
 
 	// ErrorLogsOmitPayloads keeps request payloads and websocket transcripts out of
-	// error-only logs written while request-log is off, so prompts never reach disk.
+	// error-only logs while request-log is off. Responses and errors are retained.
 	ErrorLogsOmitPayloads bool `yaml:"error-logs-omit-payloads" json:"error-logs-omit-payloads"`
 
 	// UsageStatisticsEnabled toggles in-memory usage aggregation; when false, usage data is discarded.

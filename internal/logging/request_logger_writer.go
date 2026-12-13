@@ -64,15 +64,14 @@ func (l *FileRequestLogger) LogRequestWithOptionsAndAllSources(url, method strin
 func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHeaders map[string][]string, body []byte, statusCode int, responseHeaders map[string][]string, response, websocketTimeline []byte, websocketTimelineSource *FileBodySource, apiRequest []byte, apiRequestSource *FileBodySource, apiResponse []byte, apiResponseSource *FileBodySource, apiWebsocketTimeline []byte, apiWebsocketTimelineSource *FileBodySource, apiResponseErrors []*interfaces.ErrorMessage, force bool, requestID string, requestTimestamp, apiResponseTimestamp time.Time) error {
 	defer cleanupFileBodySources(websocketTimelineSource, apiRequestSource, apiResponseSource, apiWebsocketTimelineSource)
 
-	if !l.enabled && !force {
+	enabled, omitPayloads := l.requestLogPolicy()
+	if !enabled && !force {
 		return nil
 	}
 
-	if force && !l.enabled && l.errorLogsOmitPayloads.Load() {
-		// With error-logs-omit-payloads on, error-only logs keep diagnostics but not
-		// conversation content: request payloads and websocket transcripts are
-		// replaced by a size note. The deferred cleanup above still
-		// removes the original temp-file sources.
+	if force && !enabled && omitPayloads {
+		// Omit request bodies and drop WebSocket transcripts. The deferred cleanup
+		// still removes the original temporary sources. Responses are unchanged.
 		body = omittedPayloadNotice(len(body))
 		if len(apiRequest) > 0 || hasFileBodySourcePayload(apiRequestSource) {
 			apiRequest = omittedPayloadNotice(len(apiRequest))
@@ -82,7 +81,7 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 		apiWebsocketTimeline, apiWebsocketTimelineSource = nil, nil
 	}
 
-	if l.homeEnabled && l.enabled {
+	if l.homeEnabled && enabled {
 		responseToWrite, decompressErr := l.decompressResponse(responseHeaders, response)
 		if decompressErr != nil {
 			responseToWrite = response
@@ -125,7 +124,7 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 
 	// Generate filename with request ID
 	filename := l.generateFilename(url, requestID)
-	if (force && !l.enabled) || (statusCode >= 400 && statusCode != 499) {
+	if (force && !enabled) || (statusCode >= 400 && statusCode != 499) {
 		filename = l.generateErrorFilename(url, requestID)
 	}
 
@@ -185,7 +184,7 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 		return fmt.Errorf("failed to write log file: %w", writeErr)
 	}
 
-	if force && !l.enabled {
+	if force && !enabled {
 		if errCleanup := l.cleanupOldErrorLogs(); errCleanup != nil {
 			log.WithError(errCleanup).Warn("failed to clean up old error logs")
 		}
@@ -207,7 +206,7 @@ func (l *FileRequestLogger) logRequestWithSources(url, method string, requestHea
 //   - StreamingLogWriter: A writer for streaming response chunks
 //   - error: An error if logging initialization fails, nil otherwise
 func (l *FileRequestLogger) LogStreamingRequest(url, method string, headers map[string][]string, body []byte, requestID string) (StreamingLogWriter, error) {
-	if !l.enabled {
+	if !l.IsEnabled() {
 		return &NoOpStreamingLogWriter{}, nil
 	}
 
@@ -406,9 +405,12 @@ func (l *FileRequestLogger) sanitizeForFilename(path string) string {
 	return sanitized
 }
 
-// cleanupOldErrorLogs keeps only the newest errorLogsMaxFiles forced error log files.
+// cleanupOldErrorLogs applies the current directory limit, even for a slow write.
 func (l *FileRequestLogger) cleanupOldErrorLogs() error {
-	if l.errorLogsMaxFiles <= 0 {
+	l.policyMu.RLock()
+	enabled, limit := l.enabled, l.errorLogsMaxFiles
+	l.policyMu.RUnlock()
+	if enabled || limit <= 0 {
 		return nil
 	}
 
@@ -439,7 +441,7 @@ func (l *FileRequestLogger) cleanupOldErrorLogs() error {
 		files = append(files, logFile{name: name, modTime: info.ModTime()})
 	}
 
-	if len(files) <= l.errorLogsMaxFiles {
+	if len(files) <= limit {
 		return nil
 	}
 
@@ -447,8 +449,18 @@ func (l *FileRequestLogger) cleanupOldErrorLogs() error {
 		return files[i].modTime.After(files[j].modTime)
 	})
 
-	for _, file := range files[l.errorLogsMaxFiles:] {
-		if errRemove := os.Remove(filepath.Join(l.logsDir, file.name)); errRemove != nil {
+	// Recheck before each deletion. A policy update can proceed during the
+	// directory scan but must not complete between the check and removal.
+	for i := len(files) - 1; i >= 0; i-- {
+		file := files[i]
+		l.policyMu.RLock()
+		if l.enabled || l.errorLogsMaxFiles <= 0 || i < l.errorLogsMaxFiles {
+			l.policyMu.RUnlock()
+			break
+		}
+		errRemove := os.Remove(filepath.Join(l.logsDir, file.name))
+		l.policyMu.RUnlock()
+		if errRemove != nil && !os.IsNotExist(errRemove) {
 			log.WithError(errRemove).Warnf("failed to remove old error log: %s", file.name)
 		}
 	}
