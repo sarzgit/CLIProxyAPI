@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
@@ -20,7 +21,7 @@ import (
 )
 
 const (
-	// QuotaHistoryFileName is the history file stored beside the config file.
+	// QuotaHistoryFileName is the old unscoped filename. Its owner cannot be inferred.
 	QuotaHistoryFileName = "quota-history.json"
 
 	// weeklyWindowMinutes is the length of the Claude and Codex weekly windows.
@@ -42,6 +43,7 @@ const (
 
 // errQuotaHistoryWriteBlocked marks a flush skipped because the existing
 // history file could not be read; writing would overwrite it.
+var errUnsupportedHistory = errors.New("unsupported quota history format")
 var errQuotaHistoryWriteBlocked = errors.New("quota history file unreadable; writes paused")
 
 // QuotaHistorySample is one recorded point of a credential's weekly quota.
@@ -57,6 +59,7 @@ type QuotaHistorySample struct {
 // QuotaHistoryEntry is the recorded history of one credential.
 type QuotaHistoryEntry struct {
 	AuthID        string               `json:"-"`
+	Identity      string               `json:"identity,omitempty"`
 	Provider      string               `json:"provider"`
 	Label         string               `json:"label"`
 	FileName      string               `json:"file_name"`
@@ -72,6 +75,7 @@ type quotaHistoryFile struct {
 // quotaHistoryObservation is the small, already parsed value handed from the
 // request path to the recorder goroutine.
 type quotaHistoryObservation struct {
+	identity      string
 	authID        string
 	provider      string
 	label         string
@@ -105,6 +109,9 @@ type QuotaHistoryRecorder struct {
 
 	writeMu sync.Mutex
 
+	closeOnce  sync.Once
+	closeDone  chan struct{}
+	closeErr   error
 	loopMu     sync.Mutex
 	loopCancel context.CancelFunc
 	loopDone   chan struct{}
@@ -115,6 +122,7 @@ type QuotaHistoryRecorder struct {
 func NewQuotaHistoryRecorder(path string) *QuotaHistoryRecorder {
 	return &QuotaHistoryRecorder{
 		path:         strings.TrimSpace(path),
+		closeDone:    make(chan struct{}),
 		queue:        make(chan quotaHistoryObservation, quotaHistoryQueueSize),
 		wake:         make(chan struct{}, 1),
 		writeBlocked: true,
@@ -128,7 +136,10 @@ func QuotaHistoryPathForConfig(configPath string) string {
 	if configPath == "" {
 		return ""
 	}
-	return filepath.Join(filepath.Dir(configPath), QuotaHistoryFileName)
+	// Never claim an old directory-wide history for an arbitrary sibling config.
+	configPath = filepath.Clean(configPath)
+	name := sha256.Sum256([]byte(filepath.Base(configPath)))
+	return filepath.Join(filepath.Dir(configPath), fmt.Sprintf("quota-history-%x.json", name[:16]))
 }
 
 func (r *QuotaHistoryRecorder) now() time.Time {
@@ -169,6 +180,11 @@ func (r *QuotaHistoryRecorder) load() error {
 			r.entries[id] = stored
 			continue
 		}
+		if !stored.matches(current.Provider, current.Identity) {
+			// A pending replacement owns this ID. Never relabel the previous account.
+			r.dirty = true
+			continue
+		}
 		current.Samples = mergeQuotaHistorySamples(stored.Samples, current.Samples)
 		r.dirty = true
 	}
@@ -192,6 +208,9 @@ func (r *QuotaHistoryRecorder) readFile() (map[string]*QuotaHistoryEntry, error)
 		return nil, nil
 	}
 	file, errDecode := decodeQuotaHistoryFile(data)
+	if errors.Is(errDecode, errUnsupportedHistory) {
+		return nil, errDecode
+	}
 	if errDecode != nil {
 		backup, errCreate := os.CreateTemp(filepath.Dir(r.path), filepath.Base(r.path)+".corrupt-"+r.now().UTC().Format("20060102T150405Z")+"-*")
 		if errCreate != nil {
@@ -230,7 +249,7 @@ func decodeQuotaHistoryFile(data []byte) (quotaHistoryFile, error) {
 	}
 	root := ojson.ParseBytes(data)
 	if !root.IsObject() {
-		return file, errors.New("invalid quota history object")
+		return file, errUnsupportedHistory
 	}
 	var decodeErr error
 	integer := func(value ojson.Result) int64 {
@@ -251,8 +270,8 @@ func decodeQuotaHistoryFile(data []byte) (quotaHistoryFile, error) {
 	}
 	file.Version = int(integer(root.Get("version")))
 	accounts := root.Get("accounts")
-	if accounts.Exists() && accounts.Type != ojson.Null && !accounts.IsObject() {
-		return file, errors.New("invalid quota history accounts")
+	if decodeErr != nil || file.Version != quotaHistoryFileVersion || !accounts.IsObject() {
+		return file, errUnsupportedHistory
 	}
 	accounts.ForEach(func(key, value ojson.Result) bool {
 		if value.Type == ojson.Null {
@@ -263,7 +282,7 @@ func decodeQuotaHistoryFile(data []byte) (quotaHistoryFile, error) {
 			return false
 		}
 		entry := &QuotaHistoryEntry{
-			Provider: text(value.Get("provider")), Label: text(value.Get("label")),
+			Identity: text(value.Get("identity")), Provider: text(value.Get("provider")), Label: text(value.Get("label")),
 			FileName: text(value.Get("file_name")), WindowMinutes: integer(value.Get("window_minutes")),
 		}
 		samples := value.Get("samples")
@@ -339,7 +358,12 @@ func (r *QuotaHistoryRecorder) Observe(auth *Auth) {
 	if !ok {
 		return
 	}
+	identity := quotaHistoryIdentity(auth)
+	if identity == "" {
+		return
+	}
 	observation := quotaHistoryObservation{
+		identity:      identity,
 		authID:        auth.ID,
 		provider:      strings.ToLower(strings.TrimSpace(auth.Provider)),
 		label:         QuotaHistoryLabel(auth),
@@ -399,8 +423,11 @@ func (r *QuotaHistoryRecorder) apply(observation quotaHistoryObservation) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	entry := r.entries[observation.authID]
-	if entry == nil {
-		entry = &QuotaHistoryEntry{AuthID: observation.authID}
+	if entry == nil || !entry.matches(observation.provider, observation.identity) {
+		if entry != nil && len(entry.Samples) > 0 && entry.Samples[len(entry.Samples)-1].T > observation.sample.T {
+			return
+		}
+		entry = &QuotaHistoryEntry{AuthID: observation.authID, Identity: observation.identity}
 		r.entries[observation.authID] = entry
 	}
 	if entry.Provider != observation.provider || entry.Label != observation.label ||
@@ -564,24 +591,43 @@ func (r *QuotaHistoryRecorder) flushAndLog() {
 	}
 }
 
-// Close stops the recorder goroutine, applies anything still queued and
-// writes pending history.
+// Close waits for all accepted observations to be flushed.
 func (r *QuotaHistoryRecorder) Close() error {
+	return r.CloseContext(context.Background())
+}
+
+// CloseContext stops admission once. Cancelling the wait cannot interrupt a
+// filesystem call. The same final flush may finish after the caller returns.
+func (r *QuotaHistoryRecorder) CloseContext(ctx context.Context) error {
 	if r == nil {
 		return nil
 	}
-	r.loopMu.Lock()
-	defer r.loopMu.Unlock()
-	r.admissionMu.Lock()
-	r.closed.Store(true)
-	r.admissionMu.Unlock()
-	cancel, done := r.loopCancel, r.loopDone
-	if cancel != nil {
-		cancel()
-		<-done
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	r.Drain()
-	return r.Flush()
+	r.closeOnce.Do(func() {
+		r.closed.Store(true)
+		go func() {
+			defer close(r.closeDone)
+			// Wait for producers that passed the admission check before closure.
+			r.admissionMu.Lock()
+			r.admissionMu.Unlock()
+			r.loopMu.Lock()
+			cancel, done := r.loopCancel, r.loopDone
+			r.loopMu.Unlock()
+			if cancel != nil {
+				cancel()
+				<-done
+			}
+			r.closeErr = r.Flush()
+		}()
+	})
+	select {
+	case <-r.closeDone:
+		return r.closeErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Flush applies retention and writes history to disk if anything changed.
@@ -743,6 +789,42 @@ func quotaHistorySampleFromAuth(auth *Auth) (QuotaHistorySample, int64, bool) {
 func remainingFromUsedPercent(used float64) float64 {
 	remaining := 100 - math.Max(0, math.Min(100, used))
 	return math.Round(remaining*quotaHistoryPercentDecimals) / quotaHistoryPercentDecimals
+}
+
+// A filename identifies a slot, not its owner. Prefer provider account metadata
+// so token rotation does not split a series. Never persist raw credentials.
+func quotaHistoryIdentity(a *Auth) string {
+	if a == nil {
+		return ""
+	}
+	field := func(key string) string {
+		if v := authMetadataString(a, key); v != "" {
+			return v
+		}
+		return authAttribute(a, key)
+	}
+	email := strings.ToLower(field("email"))
+	account, uuid, org := field("account_id"), field("account_uuid"), field("organization_id")
+	// Setup tokens and failed profile lookups can produce a Claude UUID
+	// derived solely from the filename. Never trust that UUID on its own.
+	grant := ""
+	if email == "" && account == "" && (uuid == "" || strings.EqualFold(strings.TrimSpace(a.Provider), "claude")) {
+		grant = AuthGrantFingerprint(a)
+		if grant == "" {
+			return ""
+		}
+	}
+	fields := []string{account, uuid, org, field("organization_uuid"), field("user_id"), email, grant}
+	return fmt.Sprintf("account:%x", sha256.Sum256([]byte(fmt.Sprintf("%q", fields))))
+}
+
+func (e QuotaHistoryEntry) matches(provider, identity string) bool {
+	return identity != "" && e.Provider == provider && e.Identity == identity
+}
+
+// MatchesAuth reports whether a series belongs to the current credential.
+func (e QuotaHistoryEntry) MatchesAuth(a *Auth) bool {
+	return a != nil && e.AuthID == a.ID && e.matches(strings.ToLower(strings.TrimSpace(a.Provider)), quotaHistoryIdentity(a))
 }
 
 // QuotaHistoryLabel returns a human label for a credential: its email or

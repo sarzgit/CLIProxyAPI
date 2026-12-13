@@ -39,3 +39,7 @@ bin
 .bmad
 _bmad
 _bmad-output
+
+# Private quota history, temporary writes and corrupt backups
+**/quota-history*.json
+**/quota-history*.json.*

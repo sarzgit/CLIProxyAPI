@@ -23,7 +23,7 @@ func TestServiceQuotaHistoryShutdownPersistsPendingSamples(t *testing.T) {
 	}
 	// Run cancellation happens before server stop and recorder close.
 	cancel()
-	r.Observe(&coreauth.Auth{ID: "shutdown", Provider: "claude", Quota: coreauth.QuotaState{
+	r.Observe(&coreauth.Auth{ID: "shutdown", Provider: "claude", Metadata: map[string]any{"email": "sample@example.org"}, Quota: coreauth.QuotaState{
 		ObservedAt: time.Now(), Signals: map[string]string{"Anthropic-Ratelimit-Unified-7d-Utilization": "0.25"},
 	}})
 	if errShutdown := service.Shutdown(context.Background()); errShutdown != nil {

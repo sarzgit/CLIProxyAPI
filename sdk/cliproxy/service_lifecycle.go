@@ -379,7 +379,10 @@ func (s *Service) Shutdown(ctx context.Context) error {
 			if s.coreManager != nil {
 				s.coreManager.SetQuotaHistoryRecorder(nil)
 			}
-			if errCloseHistory := s.quotaHistory.Close(); errCloseHistory != nil {
+			if errCloseHistory := s.quotaHistory.CloseContext(ctx); errCloseHistory != nil {
+				if shutdownErr == nil {
+					shutdownErr = errCloseHistory
+				}
 				log.WithError(errCloseHistory).Warn("failed to persist quota history during shutdown")
 			}
 		}

@@ -68,7 +68,7 @@ func (h *Handler) GetQuotaHistory(c *gin.Context) {
 		if fileName := strings.TrimSpace(auth.FileName); fileName != "" {
 			account.FileName = filepath.Base(fileName)
 		}
-		if entry, ok := history[auth.ID]; ok {
+		if entry, ok := history[auth.ID]; ok && entry.MatchesAuth(auth) {
 			account.WindowMinutes = entry.WindowMinutes
 			if entry.Samples != nil {
 				account.Samples = entry.Samples
