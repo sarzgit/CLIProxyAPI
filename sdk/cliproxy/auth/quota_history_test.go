@@ -295,7 +295,8 @@ func TestQuotaHistoryCorruptFileIsIgnored(t *testing.T) {
 }
 
 func TestQuotaHistoryPathForConfig(t *testing.T) {
-	if got := QuotaHistoryPathForConfig(filepath.Join("home", "cfg", "config.yaml")); got != filepath.Join("home", "cfg", QuotaHistoryFileName) {
+	dir := filepath.Join("home", "cfg")
+	if got := QuotaHistoryPathForConfig(filepath.Join(dir, "config.yaml")); filepath.Dir(got) != dir || filepath.Base(got) == QuotaHistoryFileName || got != QuotaHistoryPathForConfig(filepath.Join(dir, "config.yaml")) {
 		t.Fatalf("path=%q", got)
 	}
 	if got := QuotaHistoryPathForConfig(" "); got != "" {
@@ -307,7 +308,7 @@ func TestManagerMarkResultFeedsQuotaHistory(t *testing.T) {
 	manager := NewManager(nil, nil, nil)
 	recorder := NewQuotaHistoryRecorder("")
 	manager.SetQuotaHistoryRecorder(recorder)
-	auth, errRegister := manager.Register(context.Background(), &Auth{ID: "codex-history.json", Provider: "codex"})
+	auth, errRegister := manager.Register(context.Background(), &Auth{ID: "codex-history.json", Provider: "codex", Metadata: map[string]any{"account_id": "codex-history"}})
 	if errRegister != nil || auth == nil {
 		t.Fatalf("Register() auth=%#v err=%v", auth, errRegister)
 	}
@@ -469,7 +470,7 @@ func TestQuotaHistoryRecoveryMergesPendingSamples(t *testing.T) {
 		t.Fatal(errRemove)
 	}
 	if errWrite := writeQuotaHistoryFile(path, quotaHistoryFile{Version: 1, Accounts: map[string]*QuotaHistoryEntry{
-		"same": {Provider: "claude", Samples: []QuotaHistorySample{
+		"same": {Provider: "claude", Identity: quotaHistoryIdentity(quotaHistoryAuth("same", "claude", now, nil)), Samples: []QuotaHistorySample{
 			{T: now.Add(-time.Hour).Unix(), RemainingPercent: 90},
 			{T: now.Unix(), RemainingPercent: 30},
 		}},
@@ -490,7 +491,7 @@ func TestQuotaHistoryRecoveryMergesPendingSamples(t *testing.T) {
 func TestQuotaHistoryCorruptBackupsArePreserved(t *testing.T) {
 	now := time.Unix(1_794_390_000, 0)
 	path := filepath.Join(t.TempDir(), QuotaHistoryFileName)
-	for _, corrupt := range []string{"{broken one", `{"accounts":{"a":{"samples":"wrong type"}}}`} {
+	for _, corrupt := range []string{"{broken one", `{"version":1,"accounts":{"a":{"samples":"wrong type"}}}`} {
 		if errWrite := os.WriteFile(path, []byte(corrupt), 0o600); errWrite != nil {
 			t.Fatal(errWrite)
 		}
@@ -514,7 +515,7 @@ func TestQuotaHistoryCorruptBackupsArePreserved(t *testing.T) {
 		}
 		contents[string(data)] = true
 	}
-	if !contents["{broken one"] || !contents[`{"accounts":{"a":{"samples":"wrong type"}}}`] {
+	if !contents["{broken one"] || !contents[`{"version":1,"accounts":{"a":{"samples":"wrong type"}}}`] {
 		t.Fatalf("corrupt originals lost: %v", contents)
 	}
 }
@@ -714,7 +715,7 @@ func TestReviewR5RecoveryPreservesSameSecondDrops(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := writeQuotaHistoryFile(path, quotaHistoryFile{Version: 1, Accounts: map[string]*QuotaHistoryEntry{
-		"same": {Provider: "claude", WindowMinutes: 10080, Samples: []QuotaHistorySample{{T: now.Add(-time.Hour).Unix(), RemainingPercent: 60}}},
+		"same": {Provider: "claude", Identity: quotaHistoryIdentity(quotaHistoryAuth("same", "claude", now, nil)), WindowMinutes: 10080, Samples: []QuotaHistorySample{{T: now.Add(-time.Hour).Unix(), RemainingPercent: 60}}},
 	}}); err != nil {
 		t.Fatal(err)
 	}

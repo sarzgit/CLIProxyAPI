@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -45,7 +47,7 @@ func TestGetQuotaHistoryResponseShape(t *testing.T) {
 		recorder.Observe(claude)
 	}
 	recorder.Observe(&coreauth.Auth{
-		ID: "codex-gone.json", FileName: "codex-gone.json", Provider: "codex", Label: "gone@example.com",
+		ID: "codex-gone.json", FileName: "codex-gone.json", Provider: "codex", Label: "gone@example.com", Metadata: map[string]any{"email": "gone@example.com"},
 		Quota: coreauth.QuotaState{ObservedAt: now.Add(-time.Hour), Signals: map[string]string{
 			"X-Codex-Primary-Used-Percent":   "5",
 			"X-Codex-Primary-Window-Minutes": "10080",
@@ -118,5 +120,95 @@ func TestGetQuotaHistoryRejectsInvalidSince(t *testing.T) {
 	h.GetQuotaHistory(ctx)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestGetQuotaHistoryRejectsReusedCredentialID(t *testing.T) {
+	manager := coreauth.NewManager(nil, nil, nil)
+	recorder := coreauth.NewQuotaHistoryRecorder("")
+	manager.SetQuotaHistoryRecorder(recorder)
+	prior := &coreauth.Auth{ID: "same.json", Provider: "claude", Metadata: map[string]any{"email": "first@example.org"},
+		Quota: coreauth.QuotaState{ObservedAt: time.Now(), Signals: map[string]string{"Anthropic-Ratelimit-Unified-7d-Utilization": "0.5"}}}
+	recorder.Observe(prior)
+	recorder.Drain()
+	if _, err := manager.Register(t.Context(), &coreauth.Auth{ID: prior.ID, Provider: prior.Provider, Metadata: map[string]any{"email": "replacement@example.org"}}); err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, manager)
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v8/management/quota/history", nil)
+	h.GetQuotaHistory(ctx)
+	var result quotaHistoryResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Accounts) != 1 || result.Accounts[0].Label != "replacement@example.org" || len(result.Accounts[0].Samples) != 0 {
+		t.Fatal("replacement received prior account data")
+	}
+}
+
+func TestQuotaHistoryClaudeSyntheticUUIDAfterRestart(t *testing.T) {
+	path := coreauth.QuotaHistoryPathForConfig(filepath.Join(t.TempDir(), "config.yaml"))
+	now := time.Now().Truncate(time.Second)
+	makeAuth := func(grant, used string, at time.Time) *coreauth.Auth {
+		a := &coreauth.Auth{ID: "claude.json", FileName: "claude.json", Provider: "claude",
+			Metadata: map[string]any{"access_token": grant, "is_setup_token": true},
+			Quota:    coreauth.QuotaState{ObservedAt: at, Signals: map[string]string{"Anthropic-Ratelimit-Unified-7d-Utilization": used}}}
+		a.Metadata["account_uuid"] = helps.StableClaudeCLIAccountUUID(helps.ClaudeCLIAuthIdentitySeed(a))
+		return a
+	}
+	first := makeAuth("synthetic-old", "0.4", now.Add(-time.Minute))
+	second := makeAuth("synthetic-new", "0.1", now)
+	if first.Metadata["account_uuid"] != second.Metadata["account_uuid"] {
+		t.Fatal("fixture must share the generated ID")
+	}
+	record := func(a *coreauth.Auth) {
+		r := coreauth.NewQuotaHistoryRecorder(path)
+		if err := r.Load(); err != nil {
+			t.Fatal(err)
+		}
+		r.Observe(a)
+		if err := r.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(a *coreauth.Auth) []coreauth.QuotaHistorySample {
+		r := coreauth.NewQuotaHistoryRecorder(path)
+		if err := r.Load(); err != nil {
+			t.Fatal(err)
+		}
+		m := coreauth.NewManager(nil, nil, nil)
+		m.SetQuotaHistoryRecorder(r)
+		if _, err := m.Register(t.Context(), a); err != nil {
+			t.Fatal(err)
+		}
+		h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, m)
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/v8/management/quota/history", nil)
+		h.GetQuotaHistory(ctx)
+		var result quotaHistoryResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != 200 || len(result.Accounts) != 1 {
+			t.Fatal("missing current credential")
+		}
+		return result.Accounts[0].Samples
+	}
+	record(first)
+	if got := read(first); len(got) != 1 || got[0].RemainingPercent != 60 {
+		t.Fatal("original sample missing")
+	}
+	if got := read(second); len(got) != 0 {
+		t.Error("replacement inherited prior grant")
+	}
+	record(second)
+	if got := read(second); len(got) != 1 || got[0].RemainingPercent != 90 {
+		t.Error("mixed grant history after restart")
+	}
+	if got := read(first); len(got) != 0 {
+		t.Error("old grant inherited new readings")
 	}
 }
